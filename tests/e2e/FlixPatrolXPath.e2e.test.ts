@@ -457,8 +457,19 @@ describe.skipIf(!process.env.E2E_FLARESOLVERR_URL)('FlixPatrol XPath drift (E2E)
   const pages = new Map<string, string>();
   const details = new Map<string, DerivedDetail>();
   let requestCount = 0;
+  let bootstrapStartedAt = Date.now();
   /** The one weekly country page fetched, resolved at bootstrap from the live week index. */
   let weeklyCountryPath: string;
+
+  /**
+   * Progress goes straight to stdout, bypassing Vitest's console capture: when
+   * bootstrap hangs, the last "start" line must already be in the CI log naming
+   * the page being fetched, not buffered until the hook it is stuck in returns.
+   */
+  const logProgress = (message: string): void => {
+    const elapsedSeconds = ((Date.now() - bootstrapStartedAt) / 1000).toFixed(1);
+    process.stdout.write(`[drift] ${message} (bootstrap elapsed ${elapsedSeconds}s)\n`);
+  };
 
   const page = (path: string): string => {
     const html = pages.get(path);
@@ -484,10 +495,25 @@ describe.skipIf(!process.env.E2E_FLARESOLVERR_URL)('FlixPatrol XPath drift (E2E)
     }
     await sleep(REQUEST_DELAY_MS);
     requestCount += 1;
-    const html = await client.get(`${BASE_URL}${path}`);
+    const requestNumber = requestCount;
+    const requestStartedAt = Date.now();
+    logProgress(`request ${requestNumber}/${REQUEST_BUDGET} start ${path}`);
+    let html: string | null;
+    try {
+      html = await client.get(`${BASE_URL}${path}`);
+    } catch (error) {
+      const durationSeconds = ((Date.now() - requestStartedAt) / 1000).toFixed(1);
+      logProgress(`request ${requestNumber}/${REQUEST_BUDGET} failed ${path} after ${durationSeconds}s`);
+      throw error;
+    }
+    const durationSeconds = ((Date.now() - requestStartedAt) / 1000).toFixed(1);
     if (html === null) {
+      logProgress(`request ${requestNumber}/${REQUEST_BUDGET} returned nothing ${path} after ${durationSeconds}s`);
       throw new Error(`FlixPatrol returned nothing for ${path} — the site may be down or blocking`);
     }
+    logProgress(
+      `request ${requestNumber}/${REQUEST_BUDGET} done ${path} in ${durationSeconds}s (${html.length} chars)`,
+    );
     pages.set(path, html);
     return html;
   };
@@ -517,13 +543,16 @@ describe.skipIf(!process.env.E2E_FLARESOLVERR_URL)('FlixPatrol XPath drift (E2E)
   };
 
   beforeAll(async () => {
+    bootstrapStartedAt = Date.now();
     client = new FlareSolverrClient({
       enabled: true,
       url: flareSolverrUrl,
       maxTimeout: 60000,
       disableMedia: false,
     });
+    logProgress('creating FlareSolverr session');
     await client.createSession();
+    logProgress('FlareSolverr session created');
 
     for (const path of LISTING_PATHS) {
       await fetchPage(path);
@@ -542,6 +571,7 @@ describe.skipIf(!process.env.E2E_FLARESOLVERR_URL)('FlixPatrol XPath drift (E2E)
     }
     weeklyCountryPath = buildWeeklyCountryPath('netflix', week, 'france');
     await fetchPage(weeklyCountryPath);
+    logProgress(`bootstrap complete: ${requestCount} requests, ${pages.size} pages`);
   }, BOOTSTRAP_TIMEOUT_MS);
 
   afterAll(async () => {
